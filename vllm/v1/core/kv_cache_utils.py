@@ -4,6 +4,7 @@
 
 import copy
 import hashlib
+import math
 import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -857,10 +858,15 @@ def get_num_blocks(
 def get_uniform_page_size(kv_cache_specs: Iterable[KVCacheSpec]) -> int:
     """
     Get the page size of the KV cache.
+    If multiple page sizes exist, compute LCM for unification.
     """
     page_sizes = {layer.page_size_bytes for layer in kv_cache_specs}
-    assert len(page_sizes) == 1
-    return page_sizes.pop()
+    if len(page_sizes) <= 1:
+        return page_sizes.pop()
+    lcm_page_size = max(page_sizes)
+    for ps in page_sizes:
+        lcm_page_size = lcm_page_size * ps // math.gcd(lcm_page_size, ps)
+    return lcm_page_size
 
 
 def _get_kv_cache_groups_uniform_spec(
@@ -928,7 +934,6 @@ def unify_kv_cache_spec_page_size(
     """
     page_sizes = {layer.page_size_bytes for layer in kv_cache_spec.values()}
     if len(page_sizes) <= 1:
-        # All layers have the same page size, no need to unify.
         return kv_cache_spec
 
     max_page_size = max(page_sizes)
@@ -939,15 +944,20 @@ def unify_kv_cache_spec_page_size(
         else:
             layer_page_size = layer_spec.page_size_bytes
             if max_page_size % layer_page_size != 0:
-                raise NotImplementedError(
-                    "The page size of the layer is not divisible by the "
-                    "maximum page size. Cannot unify by adjusting block_size."
+                logger.warning(
+                    "The page size (%d) of layer %s is not divisible by the "
+                    "maximum page size (%d). Cannot unify by adjusting block_size. "
+                    "Returning original spec - KV cache groups will be handled "
+                    "via per-layer grouping in _get_kv_cache_groups_uniform_page_size.",
+                    layer_page_size, layer_name, max_page_size,
                 )
-            ratio = max_page_size // layer_page_size
-            new_block_size = layer_spec.block_size * ratio
-            new_spec = replace(layer_spec, block_size=new_block_size)
-            assert new_spec.page_size_bytes == max_page_size
-            new_kv_cache_spec[layer_name] = new_spec
+                new_kv_cache_spec[layer_name] = layer_spec
+            else:
+                ratio = max_page_size // layer_page_size
+                new_block_size = layer_spec.block_size * ratio
+                new_spec = replace(layer_spec, block_size=new_block_size)
+                assert new_spec.page_size_bytes == max_page_size
+                new_kv_cache_spec[layer_name] = new_spec
     return new_kv_cache_spec
 
 

@@ -843,6 +843,12 @@ class CompilationConfig:
         return handler(value)
 
     def __post_init__(self) -> None:
+        # If no cudagraph capture sizes, disable cuDagraph mode to skip profiling
+        if self.cudagraph_capture_sizes is not None and len(self.cudagraph_capture_sizes) == 0:
+            self.cudagraph_capture_sizes = None
+            if self.cudagraph_mode is None:
+                self.cudagraph_mode = CUDAGraphMode.NONE
+
         count_none = self.custom_ops.count("none")
         count_all = self.custom_ops.count("all")
         assert count_none + count_all <= 1, "Can only specify 'none' or 'all'"

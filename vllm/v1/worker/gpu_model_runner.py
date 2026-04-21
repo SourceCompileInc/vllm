@@ -5860,9 +5860,6 @@ class GPUModelRunner(
 
     @torch.inference_mode()
     def profile_cudagraph_memory(self) -> int:
-        with set_current_vllm_config(self.vllm_config):
-            self._init_minimal_kv_cache_for_profiling()
-
         saved_num_cudagraph_captured = compilation_counter.num_cudagraph_captured
 
         capture_descs = self.cudagraph_dispatcher.get_capture_descs()
@@ -5870,8 +5867,10 @@ class GPUModelRunner(
         total_graphs = sum(len(descs) for _, descs in capture_descs)
         if total_graphs == 0:
             logger.debug("No CUDA graphs will be captured, skipping profiling")
-            self._cleanup_profiling_kv_cache()
             return 0
+
+        with set_current_vllm_config(self.vllm_config):
+            self._init_minimal_kv_cache_for_profiling()
 
         logger.info(
             "Profiling CUDA graph memory: %s",
