@@ -76,7 +76,26 @@ class XPUPlatform(Platform):
                 "Falling back to Triton Attention backend."
             )
             return AttentionBackendEnum.TRITON_ATTN.get_path()
-        elif selected_backend == AttentionBackendEnum.FLASH_ATTN:
+
+        # Auto-switch to TRITON_ATTN when fp8 kv-cache is requested on XPU.
+        # FlashAttention (FA v2) does not support fp8 kv-cache on Intel XPU
+        # (requires FA v3 + Hopper). Triton has fp8 kv-cache infrastructure.
+        if (
+            not attn_selector_config.use_sparse
+            and not attn_selector_config.use_mla
+        ):
+            kv_dtype = attn_selector_config.kv_cache_dtype
+            if kv_dtype is not None and kv_dtype.startswith("fp8"):
+                if selected_backend == AttentionBackendEnum.FLASH_ATTN:
+                    logger.info_once(
+                        "Auto-switching from FLASH_ATTN to TRITON_ATTN backend: "
+                        "FlashAttention on XPU does not support fp8 kv-cache "
+                        "(FA v2 lacks FP8 tensorcore support). "
+                        "Triton attention backend supports fp8 kv-cache on XPU."
+                    )
+                return AttentionBackendEnum.TRITON_ATTN.get_path()
+
+        if selected_backend == AttentionBackendEnum.FLASH_ATTN:
             logger.info_once("Using Flash Attention backend.")
             return AttentionBackendEnum.FLASH_ATTN.get_path()
         elif selected_backend:

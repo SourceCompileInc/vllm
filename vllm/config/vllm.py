@@ -1735,12 +1735,22 @@ class VllmConfig:
 
         # Mamba cache align-mode constraints
         if self.cache_config.mamba_cache_mode == "align":
-            assert block_size <= self.scheduler_config.max_num_batched_tokens, (
-                "In Mamba cache align mode, block_size "
-                f"({block_size}) must be <= "
-                "max_num_batched_tokens "
-                f"({self.scheduler_config.max_num_batched_tokens})."
-            )
+            if block_size > self.scheduler_config.max_num_batched_tokens:
+                logger.warning_once(
+                    "In Mamba cache align mode, block_size (%d) exceeds "
+                    "max_num_batched_tokens (%d). Auto-adjusting "
+                    "max_num_batched_tokens to block_size. "
+                    "This can be overridden by explicitly setting "
+                    "--max-num-batched-tokens.",
+                    block_size,
+                    self.scheduler_config.max_num_batched_tokens,
+                )
+                self.scheduler_config.max_num_batched_tokens = block_size
+                if (self.scheduler_config.max_num_scheduled_tokens is not None
+                        and (self.scheduler_config.max_num_scheduled_tokens
+                             < block_size)):
+                    self.scheduler_config.max_num_scheduled_tokens = block_size
+            assert block_size <= self.scheduler_config.max_num_batched_tokens
             if self.scheduler_config.long_prefill_token_threshold > 0:
                 assert self.scheduler_config.long_prefill_token_threshold >= block_size
             assert not self.scheduler_config.disable_chunked_mm_input, (

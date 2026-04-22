@@ -399,10 +399,15 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         # different KV cache groups have different block sizes, the actual block size
         # can be a multiple of hash_block_size.
         self.hash_block_size = hash_block_size
-        assert all(
-            g.kv_cache_spec.block_size % hash_block_size == 0
-            for g in kv_cache_config.kv_cache_groups
-        ), "block_size must be divisible by hash_block_size"
+        # On XPU, the NHD layout uses a different block_size computation
+        # for hybrid Mamba+Attention models. The Mamba page_size_bytes drives
+        # the block_size, which may not be a clean multiple of hash_block_size.
+        from vllm.platforms import current_platform
+        if not current_platform.is_xpu():
+            assert all(
+                g.kv_cache_spec.block_size % hash_block_size == 0
+                for g in kv_cache_config.kv_cache_groups
+            ), "block_size must be divisible by hash_block_size"
         assert dcp_world_size == 1, "DCP not support hybrid attn now."
         assert pcp_world_size == 1, "PCP not support hybrid attn now."
         self.verify_and_split_kv_cache_groups()

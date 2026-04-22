@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from vllm.model_executor.layers.attention import Attention
+from vllm.platforms import current_platform
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionImpl,
@@ -602,9 +603,19 @@ class FlashAttentionImpl(AttentionImpl):
         self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
 
         if is_quantized_kv_cache(self.kv_cache_dtype) and not flash_attn_supports_fp8():
-            raise NotImplementedError(
-                "FlashAttention does not support fp8 kv-cache on this device."
-            )
+            if current_platform.is_xpu():
+                logger.warning_once(
+                    "FlashAttention on XPU does not support fp8 kv-cache "
+                    "(FA v2 lacks FP8 tensorcore support). "
+                    "Falling back to auto (bfloat16) kv-cache. "
+                    "For fp8 kv-cache on XPU, use "
+                    "--attention-backend TRITON_ATTN."
+                )
+                self.kv_cache_dtype = "auto"
+            else:
+                raise NotImplementedError(
+                    "FlashAttention does not support fp8 kv-cache on this device."
+                )
 
         self.sinks = sinks
         if self.sinks is not None:
