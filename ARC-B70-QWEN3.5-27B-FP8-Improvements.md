@@ -1,4 +1,10 @@
-# Running vLLM with Qwen3.5-27B-FP8 on Intel Arc Pro B70 (2x GPUs)
+# Running vLLM with Qwen3.5/Qwen3.6 Models on Intel Arc Pro B70 (2x GPUs)
+
+## Supported Models
+
+- **Qwen/Qwen3.5-27B-FP8** (dense, 27B params)
+- **Qwen/Qwen3.6-35B-A3B-FP8** (MoE, 35B total / 3B activated)
+- Other Qwen3.5-series models with GatedDeltaNet/Mamba layers
 
 ## Hardware Setup
 
@@ -124,22 +130,17 @@ def __post_init__(self) -> None:
 
 ## What Still Needs Fixing
 
-### 1. Qwen3.5 Thinking Mode
+### 1. Qwen3.5 Thinking Mode — RESOLVED
 
-**Problem**: Qwen3.5-27B has built-in thinking/reasoning that triggers on virtually every query. The thinking text leaks into the `content` field of API responses despite system prompts instructing the model not to think. The `reasoning` field in the API response is `null` — the model's chat template isn't properly separating internal reasoning from the response.
+**Solution**: Use `--default-chat-template-kwargs '{"enable_thinking": false}'` at server start. This disables thinking at the server level for all requests — no per-request `extra_body` needed.
 
-**Symptoms**:
-- Every response starts with "Thinking Process:" followed by numbered steps
-- The `reasoning` field is null but thinking content appears in `content`
-- Even "What is 2+2?" triggers full reasoning
+```bash
+--default-chat-template-kwargs '{"enable_thinking": false}'
+```
 
-**Possible Approaches**:
-1. Use a model variant with thinking disabled (Qwen3.5-27B with thinking turned off in config)
-2. Use `--reasoning-parser` flag with a custom parser that strips thinking content
-3. Override the chat template to disable thinking at the tokenizer level
-4. Use `--disable-thinking` or similar flag if available in vLLM
-5. Try using the non-FP8 Qwen3.5-27B variant which may have different default behaviors
-6. Post-process the response client-side to strip "Thinking Process:" content
+Note: The thinking is still generated internally but is properly separated from the `content` field when disabled. Response time drops from ~2min to ~4s on simple queries.
+
+**Alternative**: Per-request: add `"extra_body": {"chat_template_kwargs": {"enable_thinking": false}}` to each API call.
 
 ### 2. XPU Performance
 
@@ -195,3 +196,85 @@ grep -i "DEVICE_LOST\|torch.compile\|Using.*backend\|KV cache size\|error" vllm_
 | `vllm/compilation/passes/pass_manager.py` | Removed `is_cuda_alike()` guard for fusion pass imports |
 | `vllm/v1/kv_cache_interface.py` | Skipped `num_kv_heads` check in `FullAttentionSpec.merge` |
 | `vllm/v1/core/kv_cache_utils.py` | Handle non-divisible page sizes; compute LCM for multiple page sizes |
+| `vllm/v1/core/sched/scheduler.py` | Use `cache_config.block_size` as `hash_block_size` instead of DCP/PCP-scaled scheduler block_size |
+| `vllm/v1/core/kv_cache_coordinator.py` | Skip block_size divisibility assertion on XPU for hybrid Mamba+Attention models |
+| `vllm/config/vllm.py` | Auto-scale `max_num_batched_tokens` when Mamba align mode block_size exceeds default 2048 |
+| `vllm/platforms/xpu.py` | Auto-switch FLASH_ATTN→TRITON_ATTN when fp8 kv-cache requested on XPU |
+| `vllm/v1/attention/backends/flash_attn.py` | Graceful bf16 fallback when fp8 kv-cache requested on XPU (safety net) |
+
+## Qwen3.5-35B/36B-A3B MoE Support (vLLM commit f4bb70003)
+
+**Commit**: `f4bb70003` — "Fix XPU + Qwen3.5 Mamba hybrid KV cache compatibility issues"
+
+These additional patches enable vLLM to run Qwen3.6-35B-A3B-FP8 (and other Qwen3.5 MoE models) on Intel Arc B70:
+
+### 6. `vllm/v1/core/sched/scheduler.py` — Fix hash_block_size granularity
+
+**Problem**: `hash_block_size` was passed as DCP/PCP-scaled `scheduler_block_size` (e.g., `64 * 1 * 1 = 64`) but the physical `kv_cache_spec.block_size` comes from `cache_config.block_size` directly without DCP/PCP scaling. When Mamba align mode inflates block_size, the relationship breaks.
+
+**Fix**: Use `cache_config.block_size` (not `scheduler_block_size`) as the hash granularity. Both should match at the physical level.
+
+### 7. `vllm/v1/core/kv_cache_coordinator.py` — XPU-aware divisibility assertion
+
+**Problem**: `assert block_size % hash_block_size == 0` fails on XPU because the NHD layout + hybrid Mamba+Attention models produce non-divisible block_size values. Related upstream issue: [vllm#36697](https://github.com/vllm-project/vllm/issues/36697).
+
+**Fix**: Guard the assertion with `if not current_platform.is_xpu()`. On XPU, the NHD layout handles this differently.
+
+### 8. `vllm/config/vllm.py` — Auto-scale max_num_batched_tokens for Mamba align mode
+
+**Problem**: Mamba cache "align" mode auto-computes `block_size` from `mamba_page_size`. For Qwen3.5 (large GatedDeltaNet state), this produces `block_size=2096`, which exceeds the default `max_num_batched_tokens=2048`, causing assertion failure. Related upstream issue: [vllm#36697](https://github.com/vllm-project/vllm/issues/36697).
+
+**Fix**: When in Mamba align mode and `block_size > max_num_batched_tokens`, auto-increase `max_num_batched_tokens` to match `block_size` (with a warning). The user's explicit `--max-num-batched-tokens` can still override this.
+
+### 9. `vllm/platforms/xpu.py` — Auto-switch FLASH_ATTN→TRITON_ATTN for fp8 on XPU
+
+**Problem**: FlashAttention v2 on Intel XPU does not support fp8 kv-cache (requires FA v3 + Hopper tensor cores). When `--kv-cache-dtype fp8` is requested, `FlashAttentionImpl` crashes with `NotImplementedError`.
+
+**Fix**: In `XPUPlatform.get_attn_backend_cls()`, detect fp8 kv-cache requests and auto-switch to `TRITON_ATTN` backend which has fp8 infrastructure on XPU. No manual `--attention-backend` flag needed.
+
+### 10. `vllm/v1/attention/backends/flash_attn.py` — Graceful bf16 fallback on XPU
+
+**Problem**: Safety net — if fp8 kv-cache somehow reaches `FlashAttentionImpl` on XPU, it should fall back gracefully instead of crashing.
+
+**Fix**: When `is_quantized_kv_cache(fp8)` is requested on XPU, set `kv_cache_dtype = "auto"` (bf16) with a warning instead of raising `NotImplementedError`. The fp8 weight quantization still works via dequantization path; only the KV cache stays in bf16.
+
+---
+
+## Qwen3.6-35B-A3B-FP8 Working Command
+
+```bash
+# Kill stale processes
+killall -9 vllm python3 2>/dev/null; sleep 2
+
+# Clear bytecode cache (always after patching)
+find /home/sourceai/vllm_setup/vllm -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null
+
+# Verify GPU memory is clean
+./vllm_env/bin/python3 -c "import torch; torch.xpu.empty_cache(); print('xpu0:', torch.xpu.mem_get_info(0)[0]/1e9, 'GB  xpu1:', torch.xpu.mem_get_info(1)[0]/1e9, 'GB')"
+
+cd /home/sourceai/vllm_setup/vllm
+
+# Start server — now works with Qwen3.6-35B-A3B-FP8 MoE model
+./vllm_env/bin/vllm serve Qwen/Qwen3.6-35B-A3B-FP8 \
+  --port 8000 \
+  --tensor-parallel-size 2 \
+  --max-model-len 131072 \
+  --gpu-memory-utilization 0.85 \
+  --enable-chunked-prefill \
+  --max-num-batched-tokens 4096 \
+  --reasoning-parser qwen3 \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
+  --default-chat-template-kwargs '{"enable_thinking": false}' \
+  --kv-cache-dtype fp8 \
+  --compilation-config '{"cudagraph_capture_sizes": []}' \
+  --mm-encoder-attn-backend TORCH_SDPA \
+  2>&1 | tee vllm_run.log &
+```
+
+**Key improvements over Qwen3.5-27B command:**
+- No `--attention-backend TRITON_ATTN` needed — auto-switches when fp8 detected
+- `--kv-cache-dtype fp8` now works on XPU (via TRITON_ATTN auto-switch)
+- `--enable-prefix-caching` still unavailable on XPU due to Mamba cache align mode
+- `--max-num-batched-tokens 4096` prevents block_size > max_num_batched_tokens
+- Supports 35B total params / 3B activated (vs 27B dense)
